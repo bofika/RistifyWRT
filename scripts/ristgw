@@ -1,0 +1,867 @@
+#!/bin/sh
+set -e
+
+CMD=${1:-}
+SUBARG=${2:-}
+STRICT_VALIDATION=0
+RULES_FILE=/var/run/ristgw.rules
+NFT_TABLE=ristgw
+
+usage() {
+    cat <<USAGE
+Usage: ristgw <command>
+
+Commands:
+  start|stop|restart|status   Control service (via /etc/init.d/ristgw)
+  list-ifaces                 List available interfaces (up + carrier by default)
+  validate-config [--strict]  Validate /etc/config/ristgw
+  run                         Internal: run pipeline (used by init script)
+  cleanup-rules               Remove policy routing rules added by ristgw
+USAGE
+}
+
+require_uci() {
+    if [ ! -f /lib/functions.sh ]; then
+        echo "OpenWrt functions not found (/lib/functions.sh)." >&2
+        exit 1
+    fi
+    IPKG_INSTROOT=${IPKG_INSTROOT:-}
+    . /lib/functions.sh
+}
+
+append_params() {
+    BASE="$1"
+    PARAMS="$2"
+    if [ -z "$PARAMS" ]; then
+        echo "$BASE"
+        return 0
+    fi
+    case "$BASE" in
+        *\?*) echo "$BASE&$PARAMS" ;;
+        *) echo "$BASE?$PARAMS" ;;
+    esac
+}
+
+param_known() {
+    case "$1" in
+        cname|bandwidth|buffer|buffer-min|buffer-max|rtt-min|rtt-max|reorder-buffer|congestion-control|aes-type|secret|keepalive|keepalive-interval|retx|fec|localaddress|localport|return-bandwidth|verbose-level|timing-mode|virt-dst-port|session-timeout|key-rotation|min-retries|max-retries|weight|username|password|multiplex-mode|compression)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+validate_param_string() {
+    local label="$1"
+    local s="$2"
+    [ -z "$s" ] && return 0
+    local kv key oldifs
+    oldifs="$IFS"
+    IFS='&'
+    for kv in $s; do
+        [ -z "$kv" ] && continue
+        key=${kv%%=*}
+        if ! param_known "$key"; then
+            echo "WARN: $label has unknown param key: $key" >&2
+            if [ "$STRICT_VALIDATION" -eq 1 ]; then
+                IFS="$oldifs"
+                exit 2
+            fi
+        fi
+    done
+    IFS="$oldifs"
+}
+
+append_kv() {
+    local s="$1"
+    local key="$2"
+    local val="$3"
+    if [ -z "$val" ]; then
+        echo "$s"
+        return 0
+    fi
+    if [ -z "$s" ]; then
+        echo "$key=$val"
+    else
+        echo "$s&$key=$val"
+    fi
+}
+
+param_allowed_ristsender() {
+    case "$1" in
+        buffer|bandwidth|return-bandwidth|reorder-buffer|cname|rtt-min|rtt-max|verbose-level|timing-mode|aes-type|secret|virt-dst-port|session-timeout|keepalive-interval|key-rotation|congestion-control|min-retries|max-retries|weight|username|password|multiplex-mode|compression)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+filter_params_for_ristsender() {
+    local s="$1"
+    [ -z "$s" ] && return 0
+    local kv key val out oldifs
+    out=""
+    oldifs="$IFS"
+    IFS='&'
+    for kv in $s; do
+        [ -z "$kv" ] && continue
+        key=${kv%%=*}
+        val=${kv#*=}
+        if param_allowed_ristsender "$key"; then
+            if [ -z "$out" ]; then
+                out="$key=$val"
+            else
+                out="$out&$key=$val"
+            fi
+        fi
+    done
+    IFS="$oldifs"
+    echo "$out"
+}
+
+filter_params_for_librist() {
+    local s="$1"
+    [ -z "$s" ] && return 0
+    local kv key val out oldifs
+    out=""
+    oldifs="$IFS"
+    IFS='&'
+    for kv in $s; do
+        [ -z "$kv" ] && continue
+        key=${kv%%=*}
+        val=${kv#*=}
+        case "$key" in
+            *_*) continue ;;
+        esac
+        if param_known "$key"; then
+            if [ -z "$out" ]; then
+                out="$key=$val"
+            else
+                out="$out&$key=$val"
+            fi
+        fi
+    done
+    IFS="$oldifs"
+    echo "$out"
+}
+
+validate_config() {
+    require_uci
+    if [ "${1:-}" = "--strict" ]; then
+        STRICT_VALIDATION=1
+    fi
+    config_load ristgw
+
+    local ingest_type ingest_url output_url auto_discover
+    config_get ingest_type core ingest_type
+    config_get ingest_url core ingest_url
+    config_get output_url core output_url
+    config_get auto_discover core auto_discover "0"
+
+    if [ -z "$ingest_type" ] || [ -z "$ingest_url" ] || [ -z "$output_url" ]; then
+        echo "Missing required core options: ingest_type, ingest_url, output_url" >&2
+        exit 1
+    fi
+
+    local count=0
+    local peer_params
+    config_get peer_params core peer_params
+    validate_param_string "core.peer_params" "$peer_params"
+    config_foreach _count_links link
+    if [ "$count" -eq 0 ] && [ "$auto_discover" != "1" ]; then
+        echo "No link sections configured" >&2
+        exit 1
+    fi
+
+    echo "OK"
+}
+
+cleanup_rules() {
+    if [ ! -f "$RULES_FILE" ]; then
+        if command -v nft >/dev/null 2>&1; then
+            nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        set -- $line
+        if [ $# -ge 4 ] && [ "$1" = "from" ] && [ "$3" = "table" ]; then
+            ip rule del from "$2" table "$4" >/dev/null 2>&1 || true
+        fi
+        if [ $# -ge 4 ] && [ "$1" = "fwmark" ] && [ "$3" = "table" ]; then
+            ip rule del fwmark "$2" table "$4" >/dev/null 2>&1 || true
+        fi
+    done < "$RULES_FILE"
+    rm -f "$RULES_FILE"
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
+    fi
+}
+
+discover_ifaces() {
+    local iface state carrier addr has_default
+    for path in /sys/class/net/*; do
+        iface=$(basename "$path")
+        [ "$iface" = "lo" ] && continue
+        state="unknown"
+        carrier="0"
+        [ -f "$path/operstate" ] && state=$(cat "$path/operstate")
+        [ -f "$path/carrier" ] && carrier=$(cat "$path/carrier")
+        [ "$state" != "up" ] && continue
+        [ "$carrier" != "1" ] && continue
+
+        addr=$(ip -o -4 addr show dev "$iface" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)
+        [ -z "$addr" ] && continue
+
+        has_default=0
+        if ip route show default dev "$iface" 2>/dev/null | grep -q '^default '; then
+            has_default=1
+        fi
+
+        if [ "$AUTO_INCLUDE_NON_DEFAULT" = "1" ] || [ "$has_default" -eq 1 ]; then
+            echo "$iface $addr"
+        fi
+    done
+}
+
+get_secondary_default_route() {
+    # Returns: "<via> <dev>" for the secondary default route if present
+    ip route show default | sed -n '2p' | awk '{for (i=1;i<=NF;i++) {if ($i=="via") via=$(i+1); if ($i=="dev") dev=$(i+1)} if (via!="" && dev!="") print via,dev}'
+}
+
+apply_daddr_mark() {
+    local table_id="$1"
+    local mark_iface="$2"
+    local mark_gw="$3"
+    local output_urls="$4"
+
+    [ -z "$output_urls" ] && return 0
+
+    local first_url hostport host dport
+    first_url=${output_urls%%,*}
+    hostport=${first_url#rist://}
+    hostport=${hostport%%\?*}
+    host=${hostport%:*}
+    dport=${hostport##*:}
+
+    if ! echo "$host" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo "WARN: daddr mark skipped (non-ip host: $host)" >&2
+        return 0
+    fi
+    if ! echo "$dport" | grep -Eq '^[0-9]+$'; then
+        echo "WARN: daddr mark skipped (bad port: $dport)" >&2
+        return 0
+    fi
+
+    nft add table inet "$NFT_TABLE" 2>/dev/null || true
+    nft add chain inet "$NFT_TABLE" postrouting '{ type nat hook postrouting priority mangle; }' 2>/dev/null || true
+    nft add rule inet "$NFT_TABLE" postrouting ip daddr "$host" udp dport "$dport" counter meta mark set "$table_id" 2>/dev/null || true
+
+    ip route replace table "$table_id" default via "$mark_gw" dev "$mark_iface" 2>/dev/null || true
+    local hexmark
+    hexmark=$(printf '0x%x' "$table_id")
+    while ip rule show | grep -q "fwmark $hexmark"; do
+        ip rule del fwmark "$table_id" table "$table_id" 2>/dev/null || break
+    done
+    ip rule add pref 100 fwmark "$table_id" table "$table_id" 2>/dev/null || true
+    echo "fwmark $table_id table $table_id" >> "$RULES_FILE"
+    echo "INFO: mark by daddr $host dport $dport (table $table_id via $mark_iface)" >&2
+}
+
+apply_port_marks() {
+    local ingest_port="$1"
+    local table_id="$2"
+    local pid_index="$3"
+    local mark_iface="$4"
+    local mark_gw="$5"
+
+    if ! command -v nft >/dev/null 2>&1; then
+        echo "WARN: nft not found; cannot mark ports for policy routing" >&2
+        return 0
+    fi
+
+    echo "DEBUG: apply_port_marks enter" >&2
+    local pids pid count pid_sel pid_index_norm
+    pids=$(pidof ristsender || true)
+    [ -z "$pids" ] && { echo "WARN: ristsender not running; cannot mark ports" >&2; return 0; }
+    pid_sel=""
+    pid_index_norm="$pid_index"
+    if [ -z "$pid_index_norm" ] || [ "$pid_index_norm" = "latest" ] || [ "$pid_index_norm" = "newest" ]; then
+        pid_index_norm="latest"
+    fi
+
+    if [ "$pid_index_norm" = "latest" ]; then
+        # Special value: gather ports from all ristsender PIDs, then mark them together.
+        pid_sel="all"
+    else
+        count=0
+        for pid in $pids; do
+            if [ "$count" -eq "$pid_index_norm" ]; then
+                pid_sel="$pid"
+                break
+            fi
+            count=$((count + 1))
+        done
+    fi
+
+    if [ -z "$pid_sel" ]; then
+        echo "WARN: could not select ristsender pid (index: $pid_index_norm, pids: $pids)" >&2
+        return 0
+    fi
+
+    local inodes ports inode line port_hex ip_hex port_dec
+    local udp_line udp6_line
+    local attempt
+    ports=""
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if [ "$pid_sel" = "all" ]; then
+            inodes=$(for pid in $pids; do
+                ls -l /proc/$pid/fd 2>/dev/null | awk -F'[][]' '/socket/ {print $2}'
+            done)
+        else
+            inodes=$(ls -l /proc/$pid_sel/fd 2>/dev/null | awk -F'[][]' '/socket/ {print $2}')
+        fi
+        ports=""
+        for inode in $inodes; do
+            inode_num=$(echo "$inode" | tr -cd '0-9')
+            [ -z "$inode_num" ] && continue
+            udp_line=$(awk -v inode="$inode_num" '$12==inode {print $2}' /proc/net/udp 2>/dev/null)
+            udp6_line=$(awk -v inode="$inode_num" '$12==inode {print $2}' /proc/net/udp6 2>/dev/null)
+            line="$udp_line"
+            [ -z "$line" ] && line="$udp6_line"
+            [ -z "$line" ] && continue
+            ip_hex=${line%:*}
+            port_hex=${line#*:}
+            port_dec=$((16#$port_hex))
+            [ "$port_dec" -eq "$ingest_port" ] && continue
+            [ "$ip_hex" = "0100007F" ] && continue
+            case ",$ports," in
+                *",$port_dec,"*) ;;
+                *)
+                    if [ -z "$ports" ]; then
+                        ports="$port_dec"
+                    else
+                        ports="$ports,$port_dec"
+                    fi
+                    ;;
+            esac
+        done
+        echo "DEBUG: attempt=$attempt inodes=$(echo "$inodes" | tr '\n' ' ')" >&2
+        echo "DEBUG: attempt=$attempt ports=$ports" >&2
+        [ -n "$ports" ] && break
+        sleep 1
+    done
+
+    nft add table inet "$NFT_TABLE" 2>/dev/null || true
+    nft add chain inet "$NFT_TABLE" postrouting '{ type nat hook postrouting priority mangle; }' 2>/dev/null || true
+
+    if [ -z "$ports" ]; then
+        echo "WARN: no UDP ports found to mark for pid $pid_sel (inodes: $inodes)" >&2
+        return 0
+    fi
+
+    nft add rule inet "$NFT_TABLE" postrouting udp sport { $ports } counter meta mark set "$table_id" 2>/dev/null || true
+    echo "INFO: marked UDP ports {$ports} for table $table_id via $mark_iface" >&2
+
+    if [ -z "$mark_iface" ] || [ -z "$mark_gw" ]; then
+        read -r mark_gw mark_iface <<EOF
+$(get_secondary_default_route)
+EOF
+    fi
+
+    if [ -z "$mark_iface" ] || [ -z "$mark_gw" ]; then
+        echo "WARN: could not determine secondary default route; set policy_mark_iface and policy_mark_gw" >&2
+        return 0
+    fi
+
+    # Reset our nft table to avoid stale rules
+    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+    nft add table inet "$NFT_TABLE" 2>/dev/null || true
+    nft add chain inet "$NFT_TABLE" output '{ type route hook output priority -150; }' 2>/dev/null || true
+    nft add rule inet "$NFT_TABLE" output udp sport { $ports } counter meta mark set "$table_id" 2>/dev/null || true
+
+    # Replace policy routing for this mark and keep rule priority high
+    ip route replace table "$table_id" default via "$mark_gw" dev "$mark_iface" 2>/dev/null || true
+    local hexmark
+    hexmark=$(printf '0x%x' "$table_id")
+    while ip rule show | grep -q "fwmark $hexmark"; do
+        ip rule del fwmark "$table_id" table "$table_id" 2>/dev/null || break
+    done
+    ip rule add pref 100 fwmark "$table_id" table "$table_id" 2>/dev/null || true
+    echo "fwmark $table_id table $table_id" >> "$RULES_FILE"
+    echo "INFO: marked UDP ports {$ports} for table $table_id via $mark_iface" >&2
+}
+
+_count_links() {
+    local ifname
+    config_get ifname "$1" ifname
+    if [ -n "$ifname" ]; then
+        local params
+        config_get params "$1" params
+        validate_param_string "link.$1.params" "$params"
+        count=$((count + 1))
+    fi
+}
+
+run_pipeline() {
+    require_uci
+    config_load ristgw
+
+    local pidfile="/var/run/ristgw.pid"
+    if [ -f "$pidfile" ]; then
+        local oldpid
+        oldpid=$(cat "$pidfile" 2>/dev/null || true)
+        if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+            echo "ristgw already running (pid $oldpid)" >&2
+            exit 0
+        fi
+        rm -f "$pidfile"
+    fi
+    echo $$ > "$pidfile"
+    echo "ristgw pidfile: $pidfile (pid $$)" >&2
+    trap 'rm -f "$pidfile"' EXIT
+
+    local ingest_type ingest_url output_url log_level stats_interval rist_stats_interval_ms profile
+    local pat_ms pmt_ms peer_params
+
+    config_get ingest_type core ingest_type
+    config_get ingest_url core ingest_url
+    config_get output_url core output_url
+    config_get log_level core log_level "info"
+    config_get stats_interval core stats_interval "5"
+    config_get rist_stats_interval_ms core rist_stats_interval_ms "1000"
+    config_get profile core profile "main"
+    config_get pat_ms core pat_ms "100"
+    config_get pmt_ms core pmt_ms "100"
+    config_get peer_params core peer_params ""
+    config_get sender_backend core sender_backend "librist"
+    validate_param_string "core.peer_params" "$peer_params"
+    config_get auto_discover core auto_discover "0"
+    config_get auto_set_localaddress core auto_set_localaddress "1"
+    config_get auto_include_non_default core auto_include_non_default "0"
+    config_get policy_mark_ports core policy_mark_ports "0"
+    config_get policy_mark_pid_index core policy_mark_pid_index "1"
+    config_get policy_mark_table core policy_mark_table ""
+    config_get policy_mark_iface core policy_mark_iface ""
+    config_get policy_mark_gw core policy_mark_gw ""
+    config_get policy_mark_daddr core policy_mark_daddr "1"
+
+    AUTO_INCLUDE_NON_DEFAULT="$auto_include_non_default"
+
+    local core_bandwidth core_buffer_min core_buffer_max core_rtt_min core_rtt_max
+    local core_reorder_buffer core_congestion_control core_aes_type core_secret
+    local core_keepalive core_retx core_fec
+    local core_buffer core_keepalive_interval core_min_retries core_max_retries core_weight core_session_timeout
+
+    config_get core_bandwidth core param_bandwidth
+    config_get core_buffer_min core param_buffer_min
+    config_get core_buffer_max core param_buffer_max
+    config_get core_buffer core param_buffer
+    config_get core_rtt_min core param_rtt_min
+    config_get core_rtt_max core param_rtt_max
+    config_get core_reorder_buffer core param_reorder_buffer
+    config_get core_congestion_control core param_congestion_control
+    config_get core_aes_type core param_aes_type
+    config_get core_secret core param_secret
+    config_get core_keepalive core param_keepalive
+    config_get core_keepalive_interval core param_keepalive_interval
+    config_get core_retx core param_retx
+    config_get core_fec core param_fec
+    config_get core_min_retries core param_min_retries
+    config_get core_max_retries core param_max_retries
+    config_get core_weight core param_weight
+    config_get core_session_timeout core param_session_timeout
+
+    peer_params=$(append_kv "$peer_params" "bandwidth" "$core_bandwidth")
+    peer_params=$(append_kv "$peer_params" "buffer-min" "$core_buffer_min")
+    peer_params=$(append_kv "$peer_params" "buffer-max" "$core_buffer_max")
+    peer_params=$(append_kv "$peer_params" "buffer" "$core_buffer")
+    peer_params=$(append_kv "$peer_params" "rtt-min" "$core_rtt_min")
+    peer_params=$(append_kv "$peer_params" "rtt-max" "$core_rtt_max")
+    peer_params=$(append_kv "$peer_params" "reorder-buffer" "$core_reorder_buffer")
+    peer_params=$(append_kv "$peer_params" "congestion-control" "$core_congestion_control")
+    peer_params=$(append_kv "$peer_params" "aes-type" "$core_aes_type")
+    peer_params=$(append_kv "$peer_params" "secret" "$core_secret")
+    peer_params=$(append_kv "$peer_params" "keepalive" "$core_keepalive")
+    peer_params=$(append_kv "$peer_params" "keepalive-interval" "$core_keepalive_interval")
+    peer_params=$(append_kv "$peer_params" "retx" "$core_retx")
+    peer_params=$(append_kv "$peer_params" "fec" "$core_fec")
+    peer_params=$(append_kv "$peer_params" "min-retries" "$core_min_retries")
+    peer_params=$(append_kv "$peer_params" "max-retries" "$core_max_retries")
+    peer_params=$(append_kv "$peer_params" "weight" "$core_weight")
+    peer_params=$(append_kv "$peer_params" "session-timeout" "$core_session_timeout")
+
+    if [ "$sender_backend" = "ristsender" ]; then
+        peer_params=$(filter_params_for_ristsender "$peer_params")
+    else
+        peer_params=$(filter_params_for_librist "$peer_params")
+    fi
+
+    if [ -z "$ingest_type" ] || [ -z "$ingest_url" ] || [ -z "$output_url" ]; then
+        echo "Missing required core options: ingest_type, ingest_url, output_url" >&2
+        exit 1
+    fi
+
+    PEERS=""
+    build_peer() {
+        local section="$1"
+        local ifname weight params secret cname url
+        local p_bandwidth p_buffer_min p_buffer_max p_buffer p_rtt_min p_rtt_max
+        local p_reorder_buffer p_congestion_control p_aes_type p_secret
+        local p_keepalive p_keepalive_interval p_retx p_fec p_min_retries p_max_retries p_weight p_session_timeout
+        config_get ifname "$section" ifname
+        config_get weight "$section" weight
+        config_get params "$section" params
+        config_get secret "$section" secret
+        config_get cname "$section" cname
+        config_get url "$section" url
+        config_get p_bandwidth "$section" param_bandwidth
+        config_get p_buffer_min "$section" param_buffer_min
+        config_get p_buffer_max "$section" param_buffer_max
+        config_get p_buffer "$section" param_buffer
+        config_get p_rtt_min "$section" param_rtt_min
+        config_get p_rtt_max "$section" param_rtt_max
+        config_get p_reorder_buffer "$section" param_reorder_buffer
+        config_get p_congestion_control "$section" param_congestion_control
+        config_get p_aes_type "$section" param_aes_type
+        config_get p_secret "$section" param_secret
+        config_get p_keepalive "$section" param_keepalive
+        config_get p_keepalive_interval "$section" param_keepalive_interval
+        config_get p_retx "$section" param_retx
+        config_get p_fec "$section" param_fec
+        config_get p_min_retries "$section" param_min_retries
+        config_get p_max_retries "$section" param_max_retries
+        config_get p_weight "$section" param_weight
+        config_get p_session_timeout "$section" param_session_timeout
+
+        if [ -z "$ifname" ]; then
+            echo "Skipping link '$section' (missing ifname)" >&2
+            return 0
+        fi
+
+        local peer_url="$output_url"
+        if [ -n "$url" ]; then
+            peer_url="$url"
+        fi
+
+        validate_param_string "link.$section.params" "$params"
+
+        params=$(append_kv "$params" "bandwidth" "$p_bandwidth")
+        params=$(append_kv "$params" "buffer-min" "$p_buffer_min")
+        params=$(append_kv "$params" "buffer-max" "$p_buffer_max")
+        params=$(append_kv "$params" "buffer" "$p_buffer")
+        params=$(append_kv "$params" "rtt-min" "$p_rtt_min")
+        params=$(append_kv "$params" "rtt-max" "$p_rtt_max")
+        params=$(append_kv "$params" "reorder-buffer" "$p_reorder_buffer")
+        params=$(append_kv "$params" "congestion-control" "$p_congestion_control")
+        params=$(append_kv "$params" "aes-type" "$p_aes_type")
+        params=$(append_kv "$params" "secret" "$p_secret")
+        params=$(append_kv "$params" "keepalive" "$p_keepalive")
+        params=$(append_kv "$params" "keepalive-interval" "$p_keepalive_interval")
+        params=$(append_kv "$params" "retx" "$p_retx")
+        params=$(append_kv "$params" "fec" "$p_fec")
+        params=$(append_kv "$params" "min-retries" "$p_min_retries")
+        params=$(append_kv "$params" "max-retries" "$p_max_retries")
+        params=$(append_kv "$params" "weight" "$p_weight")
+        params=$(append_kv "$params" "session-timeout" "$p_session_timeout")
+
+        if [ "$sender_backend" = "ristsender" ]; then
+            params=$(filter_params_for_ristsender "$params")
+        else
+            params=$(filter_params_for_librist "$params")
+        fi
+
+        peer_url=$(append_params "$peer_url" "$peer_params")
+        peer_url=$(append_params "$peer_url" "$params")
+        if [ -n "$secret" ]; then
+            peer_url=$(append_params "$peer_url" "secret=$secret")
+        fi
+
+        local spec="url=$peer_url,ifname=$ifname"
+        if [ -n "$weight" ]; then
+            spec="$spec,weight=$weight"
+        fi
+        if [ -n "$cname" ]; then
+            spec="$spec,cname=$cname"
+        fi
+
+        PEERS="$PEERS --peer $spec"
+    }
+
+    config_foreach build_peer link
+
+    if [ "$auto_discover" = "1" ] && [ -z "$PEERS" ]; then
+        while IFS= read -r line; do
+            set -- $line
+            local ifname="$1"
+            local ipaddr="$2"
+
+            local params=""
+            if [ "$auto_set_localaddress" = "1" ] && [ "$sender_backend" != "ristsender" ]; then
+                params=$(append_kv "$params" "localaddress" "$ipaddr")
+            fi
+
+            local peer_url="$output_url"
+            peer_url=$(append_params "$peer_url" "$peer_params")
+            peer_url=$(append_params "$peer_url" "$params")
+            peer_url=$(append_params "$peer_url" "cname=$ifname")
+
+            local spec="url=$peer_url,ifname=$ifname,weight=1,cname=$ifname"
+            PEERS="$PEERS --peer $spec"
+        done <<EOF
+$(discover_ifaces)
+EOF
+    fi
+
+    if [ -z "$PEERS" ]; then
+        echo "No valid links configured" >&2
+        exit 1
+    fi
+
+    INGEST_BIN=${INGEST_BIN:-/usr/lib/ristgw/ingest_ffmpeg.sh}
+    SENDER_BIN=${SENDER_BIN:-/usr/bin/ristgw_sender}
+    RISTSENDER_BIN=${RISTSENDER_BIN:-/usr/bin/ristsender}
+    INGEST_UDP_BIN=${INGEST_UDP_BIN:-/usr/lib/ristgw/ingest_ffmpeg_udp.sh}
+
+    if [ "$sender_backend" = "ristsender" ]; then
+        if [ ! -x "$INGEST_UDP_BIN" ]; then
+            echo "Missing ingest UDP script: $INGEST_UDP_BIN" >&2
+            exit 1
+        fi
+        if [ ! -x "$RISTSENDER_BIN" ]; then
+            echo "Missing ristsender binary: $RISTSENDER_BIN" >&2
+            exit 1
+        fi
+
+        local ingest_udp_port ingest_udp_pktsize
+        local rs_buffer rs_secret rs_encryption rs_npd rs_stats rs_verbose rs_remote rs_srpfile rs_fast_start
+        local policy_routing table_base
+
+        config_get ingest_udp_port core ingest_udp_port "8192"
+        config_get ingest_udp_pktsize core ingest_udp_pktsize "1316"
+        config_get rs_buffer core ristsender_buffer ""
+        config_get rs_secret core ristsender_secret ""
+        config_get rs_encryption core ristsender_encryption_type ""
+        config_get rs_npd core ristsender_null_packet_deletion "0"
+        config_get rs_stats core ristsender_stats_ms "1000"
+        config_get rs_verbose core ristsender_verbose "6"
+        config_get rs_remote core ristsender_remote_logging ""
+        config_get rs_srpfile core ristsender_srpfile ""
+        config_get rs_fast_start core ristsender_fast_start ""
+        config_get policy_routing core policy_routing "0"
+        config_get table_base core policy_table_base "200"
+        if [ -z "$policy_mark_table" ]; then
+            policy_mark_table=$((table_base + 1))
+        fi
+
+        OUTPUT_URLS=""
+        ROUTE_CMDS=""
+        idx=0
+        cleanup_rules
+
+        build_output() {
+            local section="$1"
+            local ifname weight params secret cname url local_ip
+            local p_localaddress p_localport
+            config_get ifname "$section" ifname
+            config_get params "$section" params
+            config_get secret "$section" secret
+            config_get cname "$section" cname
+            config_get url "$section" url
+            config_get local_ip "$section" local_ip
+            config_get p_localaddress "$section" param_localaddress
+            config_get p_localport "$section" param_localport
+
+            if [ -z "$ifname" ]; then
+                return 0
+            fi
+
+            local peer_url="$output_url"
+            if [ -n "$url" ]; then
+                peer_url="$url"
+            fi
+
+            if [ "$sender_backend" != "ristsender" ]; then
+                params=$(append_kv "$params" "localaddress" "$p_localaddress")
+                params=$(append_kv "$params" "localport" "$p_localport")
+            fi
+
+            if [ -z "$local_ip" ] && [ -n "$p_localaddress" ]; then
+                local_ip="$p_localaddress"
+            fi
+
+            peer_url=$(append_params "$peer_url" "$peer_params")
+            peer_url=$(append_params "$peer_url" "$params")
+            if [ -n "$secret" ]; then
+                peer_url=$(append_params "$peer_url" "secret=$secret")
+            fi
+
+        if [ -n "$cname" ]; then
+            peer_url=$(append_params "$peer_url" "cname=$cname")
+        fi
+        if [ "$sender_backend" = "ristsender" ] && [ -n "$weight" ]; then
+            peer_url=$(append_params "$peer_url" "weight=$weight")
+        fi
+
+            if [ -n "$OUTPUT_URLS" ]; then
+                OUTPUT_URLS="$OUTPUT_URLS,$peer_url"
+            else
+                OUTPUT_URLS="$peer_url"
+            fi
+
+            if [ "$policy_routing" = "1" ] && [ -n "$local_ip" ]; then
+                table=$((table_base + idx))
+                ROUTE_CMDS="$ROUTE_CMDS
+ip rule add from $local_ip table $table
+ip route flush table $table
+ROUTE_LINE=\$(ip route show table main dev $ifname | sed -n \"s/^default /default /p\" | head -n 1)
+if [ -n \"\$ROUTE_LINE\" ]; then
+  ip route add table $table \$ROUTE_LINE
+else
+  ip route add table $table default dev $ifname
+fi"
+                echo "from $local_ip table $table" >> "$RULES_FILE"
+            elif [ "$policy_routing" = "1" ] && [ -z "$local_ip" ]; then
+                echo "WARN: policy_routing enabled but link '$section' has no local_ip or param_localaddress" >&2
+            fi
+
+            idx=$((idx + 1))
+        }
+
+        config_foreach build_output link
+
+        if [ "$auto_discover" = "1" ] && [ -z "$OUTPUT_URLS" ]; then
+            while IFS= read -r line; do
+                set -- $line
+                local ifname="$1"
+                local ipaddr="$2"
+
+                local params=""
+                # ristsender does not support localaddress; rely on policy routing
+
+                local peer_url="$output_url"
+                peer_url=$(append_params "$peer_url" "$peer_params")
+                peer_url=$(append_params "$peer_url" "$params")
+                peer_url=$(append_params "$peer_url" "cname=$ifname")
+
+                if [ -n "$OUTPUT_URLS" ]; then
+                    OUTPUT_URLS="$OUTPUT_URLS,$peer_url"
+                else
+                    OUTPUT_URLS="$peer_url"
+                fi
+
+                if [ "$policy_routing" = "1" ]; then
+                    table=$((table_base + idx))
+                    ROUTE_CMDS="$ROUTE_CMDS
+ip rule add from $ipaddr table $table
+ip route flush table $table
+ROUTE_LINE=\$(ip route show table main dev $ifname | sed -n \"s/^default /default /p\" | head -n 1)
+if [ -n \"\$ROUTE_LINE\" ]; then
+  ip route add table $table \$ROUTE_LINE
+else
+  ip route add table $table default dev $ifname
+fi"
+                    echo "from $ipaddr table $table" >> "$RULES_FILE"
+                fi
+                idx=$((idx + 1))
+            done <<EOF
+$(discover_ifaces)
+EOF
+        fi
+
+        if [ -z "$OUTPUT_URLS" ]; then
+            echo "No valid output URLs built for ristsender" >&2
+            exit 1
+        fi
+
+        if [ "$policy_routing" = "1" ] && [ -n "$ROUTE_CMDS" ]; then
+            echo "Applying policy routing rules..." >&2
+            sh -c "$ROUTE_CMDS"
+        fi
+
+        RS_OPTS="-i udp://@127.0.0.1:${ingest_udp_port} -o $OUTPUT_URLS -p $profile -S $rs_stats -v $rs_verbose"
+        [ -n "$rs_buffer" ] && RS_OPTS="$RS_OPTS -b $rs_buffer"
+        [ -n "$rs_secret" ] && RS_OPTS="$RS_OPTS -s $rs_secret"
+        [ -n "$rs_encryption" ] && RS_OPTS="$RS_OPTS -e $rs_encryption"
+        [ "$rs_npd" = "1" ] && RS_OPTS="$RS_OPTS -n"
+        [ -n "$rs_remote" ] && RS_OPTS="$RS_OPTS -r $rs_remote"
+        [ -n "$rs_srpfile" ] && RS_OPTS="$RS_OPTS -F $rs_srpfile"
+        [ -n "$rs_fast_start" ] && RS_OPTS="$RS_OPTS -f $rs_fast_start"
+
+        echo "Starting ristgw pipeline (ristsender backend)..." >&2
+        echo "Ingest: $ingest_type $ingest_url" >&2
+        echo "Output URLs: $OUTPUT_URLS" >&2
+
+        "$INGEST_UDP_BIN" "$ingest_type" "$ingest_url" "$pat_ms" "$pmt_ms" "$log_level" "$ingest_udp_port" "$ingest_udp_pktsize" &
+        ING_PID=$!
+        trap 'kill $ING_PID >/dev/null 2>&1 || true' INT TERM EXIT
+        $RISTSENDER_BIN $RS_OPTS &
+        RS_PID=$!
+
+        if [ "$policy_routing" = "1" ] && [ "$policy_mark_ports" = "1" ]; then
+            echo "DEBUG: policy_mark_ports=$policy_mark_ports table=$policy_mark_table pid_index=$policy_mark_pid_index" >&2
+            # Apply deterministic daddr mark first (so nft table exists)
+            if [ "$policy_mark_daddr" = "1" ]; then
+                apply_daddr_mark "$policy_mark_table" "$policy_mark_iface" "$policy_mark_gw" "$OUTPUT_URLS"
+            fi
+            # Best-effort src port marking (may be empty on some builds)
+            sleep 3
+            apply_port_marks "$ingest_udp_port" "$policy_mark_table" "$policy_mark_pid_index" "$policy_mark_iface" "$policy_mark_gw"
+        fi
+
+        wait $RS_PID
+        kill $ING_PID >/dev/null 2>&1 || true
+        wait $ING_PID 2>/dev/null || true
+        exit 1
+    else
+        if [ ! -x "$INGEST_BIN" ]; then
+            echo "Missing ingest script: $INGEST_BIN" >&2
+            exit 1
+        fi
+        if [ ! -x "$SENDER_BIN" ]; then
+            echo "Missing sender binary: $SENDER_BIN" >&2
+            exit 1
+        fi
+
+        echo "Starting ristgw pipeline..." >&2
+        echo "Ingest: $ingest_type $ingest_url" >&2
+        echo "Output: $output_url" >&2
+        echo "Peers: $PEERS" >&2
+
+        exec "$INGEST_BIN" "$ingest_type" "$ingest_url" "$pat_ms" "$pmt_ms" "$log_level" | \
+            $SENDER_BIN --profile "$profile" --log-level "$log_level" \
+            --stats-interval "$stats_interval" --rist-stats-interval "$rist_stats_interval_ms" $PEERS
+    fi
+}
+
+case "$CMD" in
+    start|stop|restart|status)
+        /etc/init.d/ristgw "$CMD"
+        ;;
+    list-ifaces)
+        /usr/lib/ristgw/iface_util.sh
+        ;;
+    validate-config)
+        validate_config "$SUBARG"
+        ;;
+    cleanup-rules)
+        cleanup_rules
+        ;;
+    run)
+        run_pipeline
+        ;;
+    "")
+        usage
+        exit 1
+        ;;
+    *)
+        echo "Unknown command: $CMD" >&2
+        usage
+        exit 1
+        ;;
+esac

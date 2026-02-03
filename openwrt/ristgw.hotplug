@@ -1,0 +1,41 @@
+#!/bin/sh
+
+# Hotplug handler to restart ristgw when a configured interface goes up/down.
+# Controlled by: option hotplug_restart '1' in /etc/config/ristgw
+
+[ -f /lib/functions.sh ] || exit 0
+. /lib/functions.sh
+
+[ -f /etc/config/ristgw ] || exit 0
+
+ACTION=${ACTION:-}
+INTERFACE=${INTERFACE:-}
+DEVICE=${DEVICE:-}
+
+case "$ACTION" in
+    ifup|ifdown|ifupdate) ;;
+    *) exit 0 ;;
+ esac
+
+config_load ristgw
+
+local_enabled=1
+config_get local_enabled core hotplug_restart "1"
+[ "$local_enabled" = "0" ] && exit 0
+
+match_iface=0
+
+check_link() {
+    local ifname
+    config_get ifname "$1" ifname
+    if [ -n "$ifname" ] && { [ "$ifname" = "$INTERFACE" ] || [ "$ifname" = "$DEVICE" ]; }; then
+        match_iface=1
+    fi
+}
+
+config_foreach check_link link
+
+if [ "$match_iface" -eq 1 ]; then
+    logger -t ristgw "hotplug $ACTION on $INTERFACE/$DEVICE: restarting"
+    /etc/init.d/ristgw restart >/dev/null 2>&1 &
+fi
