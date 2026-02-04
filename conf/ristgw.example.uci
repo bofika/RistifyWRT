@@ -53,6 +53,18 @@ config core 'core'
     option rist_stats_interval_ms '1000'
     option hotplug_restart '1'
 
+# If your uplinks are behind CGNAT/double‑NAT, use Tailscale transport instead
+# and bind to tailscale0 (single link):
+#
+# config core 'core'
+#     option output_url 'rist://MIST_TAILSCALE_IP:55000'
+#     option sender_backend 'librist'
+#
+# config link 'ts'
+#     option ifname 'tailscale0'
+#     option weight '1'
+#     option cname 'ts'
+
 config link 'wan1'
     option ifname 'eth1'
     option weight '5'

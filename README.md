@@ -208,6 +208,48 @@ In `ristsender` mode, the ingest is sent to a local UDP port and `ristsender` re
 - `option ingest_udp_port '8192'`
 - `option ingest_udp_pktsize '1316'`
 
+### Auto-weight (librist bonding)
+
+The sender can adapt link weights based on per-peer quality stats. This helps reduce the impact of a lossy link without fully removing it.
+
+UCI options (all optional, defaults shown):
+
+```
+option auto_weight '1'            # enable/disable (1/0)
+option auto_weight_low '95'       # reduce weight when quality < 95
+option auto_weight_disable '90'   # reduce weight to 1 when quality < 90
+option auto_weight_recover '98'   # restore base weight after recovery
+option auto_weight_recover_sec '30'
+```
+
+Note: librist treats weight=0 as duplication, not disable. The auto-weight logic reduces lossy links to weight=1 and restores the base weight after sustained recovery.
+
+### Tailscale transport (NAT/CGNAT safe)
+
+If your uplinks can be double‑NATed, CGNAT, or ISP‑filtered for UDP, RIST handshakes may fail because RTCP/SDES replies never reach the sender. In that case, run RIST over Tailscale (or WireGuard) so traffic stays inside the overlay network.
+
+Steps:
+
+1. Install and log in Tailscale on both OpenWrt and the Mist server.
+2. Set the Mist input to listen on a Tailscale‑reachable port (e.g., `rist://@:55000`).
+3. Point `output_url` at the Mist Tailscale IP (e.g., `rist://100.121.159.24:55000`).
+4. Use a single `link` bound to `tailscale0` (no WAN bonding in this mode).
+
+Example UCI:
+
+```
+config core 'core'
+    option output_url 'rist://100.121.159.24:55000'
+    option sender_backend 'librist'
+
+config link 'ts'
+    option ifname 'tailscale0'
+    option weight '1'
+    option cname 'ts'
+```
+
+This keeps the RIST session stable regardless of which physical uplink you plug in.
+
 ### ristsender CLI options
 
 These map to `ristsender` flags:

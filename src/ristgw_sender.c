@@ -44,9 +44,28 @@ struct peer_cname_map {
     char cname[64];
 };
 
+struct peer_state {
+    uint32_t peer_id;
+    struct rist_peer *peer;
+    uint32_t base_weight;
+    uint32_t current_weight;
+    time_t good_since;
+    char ifname[32];
+    char cname[64];
+};
+
 static volatile sig_atomic_t g_stop = 0;
 static struct peer_cname_map g_peer_cnames[32];
 static size_t g_peer_cnames_count = 0;
+static struct peer_state g_peer_states[32];
+static size_t g_peer_states_count = 0;
+static struct rist_ctx *g_ctx = NULL;
+
+static int g_auto_weight_enabled = 1;
+static double g_auto_weight_low = 95.0;
+static double g_auto_weight_disable = 90.0;
+static double g_auto_weight_recover = 98.0;
+static int g_auto_weight_recover_sec = 30;
 
 static void on_sig(int sig)
 {
@@ -58,7 +77,10 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
         "Usage: %s [--profile main|simple|advanced] [--log-level info|debug|warn|error] \\\n"
-        "          [--stats-interval SEC] [--rist-stats-interval MS] --peer <spec> [--peer <spec> ...]\n"
+        "          [--stats-interval SEC] [--rist-stats-interval MS] \\\n"
+        "          [--auto-weight 0|1] [--auto-weight-low N] [--auto-weight-disable N] \\\n"
+        "          [--auto-weight-recover N] [--auto-weight-recover-sec N] \\\n"
+        "          --peer <spec> [--peer <spec> ...]\n"
         "\n"
         "Peer spec format (comma-separated key=value):\n"
         "  url=rist://host:port?buffer=200&reorderbuffer=20&retx=3&fec=0&secret=pass\n"
@@ -157,6 +179,54 @@ static const char *lookup_peer_cname(uint32_t peer_id)
     return "";
 }
 
+static struct peer_state *find_peer_state(uint32_t peer_id)
+{
+    for (size_t i = 0; i < g_peer_states_count; i++) {
+        if (g_peer_states[i].peer_id == peer_id)
+            return &g_peer_states[i];
+    }
+    return NULL;
+}
+
+static void maybe_adjust_peer_weight(struct peer_state *ps, double quality)
+{
+    if (!g_auto_weight_enabled || !ps || !ps->peer || !g_ctx)
+        return;
+
+    uint32_t target = ps->current_weight;
+    time_t now = time(NULL);
+
+    if (quality < g_auto_weight_disable) {
+        target = 1;
+        ps->good_since = 0;
+    } else if (quality < g_auto_weight_low) {
+        target = 1;
+        ps->good_since = 0;
+    } else if (quality >= g_auto_weight_recover) {
+        if (ps->good_since == 0)
+            ps->good_since = now;
+        if (ps->current_weight != ps->base_weight &&
+            (now - ps->good_since) >= g_auto_weight_recover_sec) {
+            target = ps->base_weight;
+        }
+    } else {
+        ps->good_since = 0;
+    }
+
+    if (target != ps->current_weight) {
+        if (rist_peer_weight_set(g_ctx, ps->peer, target) == 0) {
+            fprintf(stderr,
+                "AUTO_WEIGHT: peer=%u cname=%s quality=%.2f weight %u->%u\n",
+                ps->peer_id,
+                ps->cname[0] ? ps->cname : "(unknown)",
+                quality,
+                ps->current_weight,
+                target);
+            ps->current_weight = target;
+        }
+    }
+}
+
 static int log_cb(void *arg, enum rist_log_level level, const char *msg)
 {
     (void)arg;
@@ -195,6 +265,8 @@ static int stats_cb(void *arg, const struct rist_stats *stats)
             stats->stats.sender_peer.received,
             stats->stats.sender_peer.retransmitted,
             stats->stats.sender_peer.bandwidth);
+        maybe_adjust_peer_weight(find_peer_state(stats->stats.sender_peer.peer_id),
+                                 stats->stats.sender_peer.quality);
     } else if (stats->stats_json && stats->json_size > 0) {
         fprintf(stderr, "RIST_STATS: ts=%ld json=%s\n", (long)time(NULL), stats->stats_json);
     }
@@ -222,11 +294,16 @@ int main(int argc, char **argv)
         {"log-level", required_argument, 0, 'l'},
         {"stats-interval", required_argument, 0, 's'},
         {"rist-stats-interval", required_argument, 0, 'S'},
+        {"auto-weight", required_argument, 0, 'w'},
+        {"auto-weight-low", required_argument, 0, 'a'},
+        {"auto-weight-disable", required_argument, 0, 'd'},
+        {"auto-weight-recover", required_argument, 0, 'r'},
+        {"auto-weight-recover-sec", required_argument, 0, 'R'},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
     };
 
-    while ((opt = getopt_long(argc, argv, "p:P:l:s:S:h", long_options, &option_index)) != -1) {
+    while ((opt = getopt_long(argc, argv, "p:P:l:s:S:w:a:d:r:R:h", long_options, &option_index)) != -1) {
         switch (opt) {
         case 'p':
             peers = realloc(peers, sizeof(*peers) * (peer_count + 1));
@@ -249,6 +326,21 @@ int main(int argc, char **argv)
             break;
         case 'S':
             rist_stats_interval_ms = atoi(optarg);
+            break;
+        case 'w':
+            g_auto_weight_enabled = atoi(optarg) ? 1 : 0;
+            break;
+        case 'a':
+            g_auto_weight_low = atof(optarg);
+            break;
+        case 'd':
+            g_auto_weight_disable = atof(optarg);
+            break;
+        case 'r':
+            g_auto_weight_recover = atof(optarg);
+            break;
+        case 'R':
+            g_auto_weight_recover_sec = atoi(optarg);
             break;
         case 'h':
         default:
@@ -287,6 +379,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "Failed to create RIST sender\n");
         return 1;
     }
+    g_ctx = ctx;
 
     if (rist_stats_interval_ms > 0) {
 #if RISTGW_HAVE_STATS
@@ -321,7 +414,19 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        register_peer_cname(rist_peer_get_id(peer), peer_config->cname);
+        uint32_t peer_id = rist_peer_get_id(peer);
+        register_peer_cname(peer_id, peer_config->cname);
+        if (g_peer_states_count < (sizeof(g_peer_states) / sizeof(g_peer_states[0]))) {
+            struct peer_state *ps = &g_peer_states[g_peer_states_count++];
+            memset(ps, 0, sizeof(*ps));
+            ps->peer_id = peer_id;
+            ps->peer = peer;
+            ps->base_weight = (peers[i].weight > 0) ? (uint32_t)peers[i].weight : 1;
+            ps->current_weight = ps->base_weight;
+            strncpy(ps->ifname, peers[i].ifname ? peers[i].ifname : "",
+                    sizeof(ps->ifname) - 1);
+            strncpy(ps->cname, peer_config->cname, sizeof(ps->cname) - 1);
+        }
 
         if (peers[i].weight > 0)
             rist_peer_weight_set(ctx, peer, (uint32_t)peers[i].weight);
@@ -374,7 +479,7 @@ int main(int argc, char **argv)
         memset(&data_block, 0, sizeof(data_block));
         data_block.payload = buf;
         data_block.payload_len = (size_t)n;
-        if (rist_sender_data_write(ctx, &data_block) != 0) {
+        if (rist_sender_data_write(ctx, &data_block) < 0) {
             fprintf(stderr, "WARN: rist_sender_data_write failed\n");
         }
 

@@ -439,6 +439,11 @@ run_pipeline() {
     config_get pat_ms core pat_ms "100"
     config_get pmt_ms core pmt_ms "100"
     config_get peer_params core peer_params ""
+    config_get auto_weight core auto_weight "1"
+    config_get auto_weight_low core auto_weight_low ""
+    config_get auto_weight_disable core auto_weight_disable ""
+    config_get auto_weight_recover core auto_weight_recover ""
+    config_get auto_weight_recover_sec core auto_weight_recover_sec ""
     config_get sender_backend core sender_backend "librist"
     validate_param_string "core.peer_params" "$peer_params"
     config_get auto_discover core auto_discover "0"
@@ -833,9 +838,27 @@ EOF
         echo "Output: $output_url" >&2
         echo "Peers: $PEERS" >&2
 
+        local auto_weight_args=""
+        if [ -n "$auto_weight" ]; then
+            auto_weight_args="$auto_weight_args --auto-weight $auto_weight"
+        fi
+        if [ -n "$auto_weight_low" ]; then
+            auto_weight_args="$auto_weight_args --auto-weight-low $auto_weight_low"
+        fi
+        if [ -n "$auto_weight_disable" ]; then
+            auto_weight_args="$auto_weight_args --auto-weight-disable $auto_weight_disable"
+        fi
+        if [ -n "$auto_weight_recover" ]; then
+            auto_weight_args="$auto_weight_args --auto-weight-recover $auto_weight_recover"
+        fi
+        if [ -n "$auto_weight_recover_sec" ]; then
+            auto_weight_args="$auto_weight_args --auto-weight-recover-sec $auto_weight_recover_sec"
+        fi
+
         exec "$INGEST_BIN" "$ingest_type" "$ingest_url" "$pat_ms" "$pmt_ms" "$log_level" | \
             $SENDER_BIN --profile "$profile" --log-level "$log_level" \
-            --stats-interval "$stats_interval" --rist-stats-interval "$rist_stats_interval_ms" $PEERS
+            --stats-interval "$stats_interval" --rist-stats-interval "$rist_stats_interval_ms" \
+            $auto_weight_args $PEERS
     fi
 }
 

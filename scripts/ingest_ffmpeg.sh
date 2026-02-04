@@ -43,6 +43,8 @@ case "$INGEST_TYPE" in
 # NOTE: -bsf:v h264_mp4toannexb is safe for MP4/FLV inputs and ensures Annex-B for TS
 exec "$FFMPEG_BIN" \
     -hide_banner -loglevel "$FFLOG" \
+    -analyzeduration 2M -probesize 2M \
+    -hwaccel none \
     $INPUT_ARGS \
     -c copy -bsf:v h264_mp4toannexb \
     -f mpegts \
